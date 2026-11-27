@@ -1,10 +1,12 @@
-import pyshark
+from contextlib import closing
 import datetime
 from datetime import timedelta
 import sys
 import os
 import argparse
-from ring_link.ring_link import *
+from struct import Struct
+from ring_link.ring_link import count_round_number, gen_round_range, in_round_range, round_add, round_sub
+from tshark_capture import read_packets
 
 g_version = '1.01.00'
 g_app_name = os.path.basename(__file__).split('.')[0]
@@ -125,60 +127,17 @@ print('{} is: {}'.format(g_pacp_file_opt_key, g_pacp_file_name))
 print('{} is: {}'.format(g_output_file_opt_key, g_output_file_name))
 print('{} is: {}'.format(g_discarded_pkt_rec_file_opt_key, g_discarded_pkt_rec_file_name))
 
-#g_pacp_display_filter='(ip.src == 24.26.7.51) && (udp) && (ip.len>={})'.format(g_min_valid_pkt_len)
 g_pacp_display_filter='(udp) && (ip.len>={})'.format(g_min_valid_pkt_len)
 
-#data begins with "bcbc". e.g.
-#bc bc e1 00
-g_payload_ending_bytes_num = 6 #data ends with 4 bytes crc and "fcfc".
-#[0] is start byte number, and [1] is byte count. "*2" is becaue pkt.data.data is a string...
-g_pkt_ele_pos_dict = \
-{
-    'cmd' :               [2 * 2, 1 * 2],
-    'op_code' :           [0,     1 * 2],
-    'payload_size' :      [0,     2 * 2],
-    'ts' :                [0,     4 * 2],
-    'data_bytes' :        [0,     0],
-}
-#init pkt structure definition
-_tmp_pos, _tmp_len = g_pkt_ele_pos_dict['cmd'][0], g_pkt_ele_pos_dict['cmd'][1] 
-for k in g_pkt_ele_pos_dict.keys():
-    if 'cmd' != k:
-        g_pkt_ele_pos_dict[k][0] = _tmp_pos + _tmp_len
-        _tmp_pos, _tmp_len = g_pkt_ele_pos_dict[k][0], g_pkt_ele_pos_dict[k][1]
+# After the sync bytes, the header holds the command, opcode, size and timestamp.
+PACKET_HEADER = Struct(">2xBBHI")
+HEADER_HEX_LEN = PACKET_HEADER.size * 2
+TS_HEX_LEN = 8
 
-print(g_pkt_ele_pos_dict)
-print("")
 
 g_start_dt = datetime.datetime.now()
 print_time_point(g_start_dt, "",  " start process")
 print("\nprocessing...\n")
-
-g_cmd_bytes_str = "82"
-def get_a_pkt(cap): 
-    pkt = {'ret' : False}
-    while True:
-        try:
-            udp_pkt = cap.next()
-            #ds = str(udp_pkt.data.data)
-            ds = udp_pkt.udp.payload.raw_value
-            if(ds[g_pkt_ele_pos_dict['cmd'][0] :  g_pkt_ele_pos_dict['cmd'][0] + g_pkt_ele_pos_dict['cmd'][1]] 
-                         == g_cmd_bytes_str):
-                pkt['ret'] = True
-                pkt['sniff_time'] = udp_pkt.sniff_time
-                pkt['number'] = udp_pkt.number
-                pkt['info'] = dict()
-                for k in g_pkt_ele_pos_dict.keys():
-                    if 'data_bytes' != k: 
-                        pkt['info'][k] \
-                        = eval("0x" + ds[g_pkt_ele_pos_dict[k][0] : g_pkt_ele_pos_dict[k][0] + g_pkt_ele_pos_dict[k][1]])
-                    else: 
-                        pkt['info'][k] = ds
-
-                return pkt 
-        except StopIteration:
-            break;
-    return pkt
 
 g_statistics_dict = \
 {
@@ -195,48 +154,40 @@ g_discarded_pkt_rec_dict = \
 }
 
 def ts_is_valid(ts):
-    return (0 <= ts) and (ts <= g_dg_ring_link['capacity'] - 1)
+    return 0 <= ts <= g_max_ts
 
-def get_a_new_cust_node(ts, tk):
-    node = get_a_new_ring_link_node(ts)
-    node['data'] = [] #every item is a dict returned by get_a_pkt
-    node['first_sniff_time'] = tk
-    return node
 
 def set_start_ts():
-    if (ts_is_valid(g_dg_ring_link['ctrl_blk']['start_ts']) or 
-       (None == g_dg_ring_link['ctrl_blk']['first_pkt_node']) or
-       (len(g_dg_ring_link['ctrl_blk']['first_pkt_node']['data']) <= 0)):
+    global g_start_ts
+    first_pkt_ts = g_first_pkt_ts
+    if ts_is_valid(g_start_ts) or first_pkt_ts not in g_packets_by_ts:
         return
-    first_pkt_ts = g_dg_ring_link['ctrl_blk']['first_pkt_node']['idx']
 
     print("")
     print("first_pkt_ts is {}".format(first_pkt_ts))
 
     ts_int_f_pkt_ts = round_sub(first_pkt_ts, g_start_ts_find_ts_int) if g_start_ts_find_ts_int > 0 else first_pkt_ts
-    while ((not (ts_int_f_pkt_ts in g_dg_ring_link['indices'].keys())) and (ts_int_f_pkt_ts != first_pkt_ts)):
+    while ts_int_f_pkt_ts not in g_packets_by_ts and ts_int_f_pkt_ts != first_pkt_ts:
         ts_int_f_pkt_ts = round_add(ts_int_f_pkt_ts, 1)
-    ts_int_f_node = g_dg_ring_link['indices'][ts_int_f_pkt_ts]
     print("ts_int_f_pkt_ts is {}".format(ts_int_f_pkt_ts))
 
-    time_int_f_node = g_dg_ring_link['ctrl_blk']['first_pkt_node']['prev']
+    # Walk backwards in circular timestamp order from the first captured packet.
+    ordered_ts = sorted(g_packets_by_ts)
+    previous_idx = ordered_ts.index(first_pkt_ts) - 1
+    time_int_f_pkt_ts = ordered_ts[previous_idx]
     if g_start_ts_find_time_int > 0:
-        while ((time_int_f_node != g_dg_ring_link['ctrl_blk']['first_pkt_node']) and 
-            (abs(time_int_f_node['first_sniff_time'] - g_dg_ring_link['ctrl_blk']['first_pkt_node']['first_sniff_time'])
-                    > g_start_ts_find_time_int_delta)):
-            time_int_f_node = time_int_f_node['prev']
-    time_int_f_pkt_ts = time_int_f_node['idx']
+        while time_int_f_pkt_ts != first_pkt_ts:
+            first_in_group = g_packets_by_ts[time_int_f_pkt_ts][0]['sniff_time']
+            if abs(first_in_group - g_first_pkt_time) <= g_start_ts_find_time_int_delta:
+                break
+            previous_idx = (previous_idx - 1) % len(ordered_ts)
+            time_int_f_pkt_ts = ordered_ts[previous_idx]
     print("time_int_f_pkt_ts is {}".format(time_int_f_pkt_ts))
 
     if count_round_number(ts_int_f_pkt_ts, first_pkt_ts) >= count_round_number(time_int_f_pkt_ts, first_pkt_ts):
-        former_pkt_ts = ts_int_f_pkt_ts
-        former_node = ts_int_f_node
+        g_start_ts = ts_int_f_pkt_ts
     else:
-        former_pkt_ts = time_int_f_pkt_ts
-        former_node = time_int_f_node
-
-    g_dg_ring_link['ctrl_blk']['start_ts'] = former_pkt_ts
-    g_dg_ring_link['ctrl_blk']['start_ts_node'] = former_node
+        g_start_ts = time_int_f_pkt_ts
 
 
 def hex_digit_char_OR(c1, c2, capital = False):
@@ -268,7 +219,7 @@ def sep_hex_str(s_str, sep):
 
 _g_lost_pkt_ts_arr = []
 _g_cnt_idx = 0
-def rec_pkt_data(ts = -1, node = None, invalid_pkt_cnt = 0, d_str = "", rec_file = sys.stdout, flush_lost_pkts = False):
+def rec_pkt_data(ts = -1, packets = None, invalid_pkt_cnt = 0, d_str = "", rec_file = sys.stdout, flush_lost_pkts = False):
     global _g_lost_pkt_ts_arr
     global _g_cnt_idx 
 
@@ -297,7 +248,7 @@ def rec_pkt_data(ts = -1, node = None, invalid_pkt_cnt = 0, d_str = "", rec_file
         flush_lost_ts_arr()
         return
 
-    if (None == node) or (len(node['data']) == 0): #lost
+    if not packets: #lost
         if g_expand_ouput_lost_pkts:
             print("{:0{}}(lost)\t".format(ts, g_max_ts_digits), file = rec_file)
         else:
@@ -306,14 +257,15 @@ def rec_pkt_data(ts = -1, node = None, invalid_pkt_cnt = 0, d_str = "", rec_file
 
     flush_lost_ts_arr()
 
-    first_pkt_no = node['data'][0]['number']
-    first_pkt_sniff_time_str = node['first_sniff_time'].strftime("%Y%m%d-%H:%M:%S.%f")
+    first_pkt = packets[0]
+    first_pkt_no = first_pkt['number']
+    first_pkt_sniff_time_str = first_pkt['sniff_time'].strftime("%Y%m%d-%H:%M:%S.%f")
     pkt_ts = ts
-    pkt_cnt = len(node['data'])
+    pkt_cnt = len(packets)
     valid_pkt_cnt = pkt_cnt - invalid_pkt_cnt
-    data_str = node['data'][0]['info']['data_bytes'][0 : g_pkt_ele_pos_dict['data_bytes'][0]] + d_str
+    data_str = first_pkt['info']['data_bytes'][:HEADER_HEX_LEN] + d_str
     sep_data_str = sep_hex_str(data_str, ' ')
-    pkt_no_list = ','.join(node['data'][i]['number'] for i in range(pkt_cnt))
+    pkt_no_list = ','.join(pkt['number'] for pkt in packets)
 
     print("{}\t{}\t{:0{}}\t{}\t{}\t{}\t{}"
         .format(first_pkt_no, first_pkt_sniff_time_str, pkt_ts, g_max_ts_digits, pkt_cnt, valid_pkt_cnt, 
@@ -332,63 +284,61 @@ def refresh_stat():
     print_elapsed_time(g_start_dt, refresh_point_dt, "\t\ttime elapsed: ")
     _g_refresh_stat_point += 1
 
-    if g_dg_ring_link['cnt'] <= 0:
+    if not g_packets_by_ts:
         print("\n\nNo valid pkt exist.!\n\n")
-        g_dg_ring_link['ctrl_blk']['ts_in_capt_ord'].clear()
+        g_capture_order.clear()
         return
 
-    if not ts_is_valid(g_dg_ring_link['ctrl_blk']['start_ts']):
+    if not ts_is_valid(g_start_ts):
         set_start_ts()
 
-    print("\nstart ts: {}\n".format(g_dg_ring_link['ctrl_blk']['start_ts']))
+    print("\nstart ts: {}\n".format(g_start_ts))
 
-    s_ts = g_dg_ring_link['ctrl_blk']['start_ts']
+    s_ts = g_start_ts
     if not ts_is_valid(s_ts):
         print("\n\nError: start ts {} is not invalid!!!\n\n".format(s_ts))
-        g_dg_ring_link['ctrl_blk']['ts_in_capt_ord'].clear()
+        g_capture_order.clear()
         return
 
     start_idx = s_ts
     end_idx = round_sub(s_ts, 1)
-    while (end_idx != s_ts) and (not(end_idx in g_dg_ring_link['indices'].keys())):
+    while (end_idx != s_ts) and (end_idx not in g_packets_by_ts):
         end_idx = round_sub(end_idx, 1)
 
     if g_display_from_1st_pkt:
+        capture_order = list(g_capture_order)
         capt_idx = 0
-        display_curr_idx = g_dg_ring_link['ctrl_blk']['ts_in_capt_ord'][capt_idx]
+        display_curr_idx = capture_order[capt_idx]
         display_end_idx = round_sub(display_curr_idx, 1)
-        cared_idx_list = gen_round_range(start_idx, end_idx, g_dg_ring_link['capacity'])
+        cared_idx_list = gen_round_range(start_idx, end_idx, g_max_ts + 1)
         idx_flag_marks = dict([(i, i) for i in cared_idx_list])
     else:
         display_curr_idx = start_idx
         display_end_idx = end_idx
 
-    dbyte_pos = g_pkt_ele_pos_dict['data_bytes'][0] #not including ts
+    dbyte_pos = HEADER_HEX_LEN #not including ts
     while True:
-        if not in_round_range(display_curr_idx, start_idx, end_idx, g_dg_ring_link['capacity'], True, True):
+        if not in_round_range(display_curr_idx, start_idx, end_idx, g_max_ts + 1, True, True):
             display_curr_idx = round_add(display_curr_idx, 1)
             continue
 
-        merged_data = False
-        curr_node = g_dg_ring_link['indices'][display_curr_idx] if display_curr_idx in g_dg_ring_link['indices'].keys()\
-                                                                else None
+        group = g_packets_by_ts.get(display_curr_idx)
         d_str = ""
         invalid_pkt_cnt = 0
         discarded_pkts = dict([('should_be_len', 0), ('data', [])])
-        if (None == curr_node) or (len(curr_node['data']) == 0):
+        if not group:
             g_statistics_dict['lost_pkt'] += 1
             g_statistics_dict['total_pkt'] += 1
         else:
-            pkt_len = curr_node['data'][0]['info']['payload_size'] * 2 - g_pkt_ele_pos_dict['ts'][1] #not including ts
-            if len(curr_node['data']) > 1: #dup pkts exists
-                merged_data = True
-                pkt_cnt = len(curr_node['data'])
+            pkt_len = group[0]['info']['payload_size'] * 2 - TS_HEX_LEN #not including ts
+            if len(group) > 1: #dup pkts exists
+                pkt_cnt = len(group)
                 g_statistics_dict['total_pkt'] += pkt_cnt 
                 g_statistics_dict['dup_pkt'] += pkt_cnt 
                 d_str = '0' * pkt_len
                 for p_idx in range(pkt_cnt):
-                    pkt = curr_node['data'][p_idx]
-                    if pkt['info']['payload_size'] * 2 != (pkt_len + g_pkt_ele_pos_dict['ts'][1]):
+                    pkt = group[p_idx]
+                    if pkt['info']['payload_size'] * 2 != (pkt_len + TS_HEX_LEN):
                         g_statistics_dict['discarded_pkt(wrong_len)'] += 1
                         discarded_pkts['data'].append(pkt)
                         invalid_pkt_cnt += 1
@@ -400,18 +350,18 @@ def refresh_stat():
                     discarded_pkts['should_be_len'] = pkt_len
                     g_discarded_pkt_rec_dict['pkts'].append(discarded_pkts)
             else: #single pkt
-                pkt = curr_node['data'][0]
+                pkt = group[0]
                 d_str = pkt['info']['data_bytes'][dbyte_pos : dbyte_pos + pkt_len]
                 g_statistics_dict['total_pkt'] += 1
 
-        rec_pkt_data(display_curr_idx, curr_node, invalid_pkt_cnt, d_str, g_pkt_rec_file)
-        del_node_from_ring_link(g_dg_ring_link, curr_node)
+        rec_pkt_data(display_curr_idx, group, invalid_pkt_cnt, d_str, g_pkt_rec_file)
+        g_packets_by_ts.pop(display_curr_idx, None)
 
         if g_display_from_1st_pkt:
             if display_curr_idx in idx_flag_marks.keys(): del idx_flag_marks[display_curr_idx]
 
             capt_idx += 1
-            if capt_idx >= len(g_dg_ring_link['ctrl_blk']['ts_in_capt_ord']):
+            if capt_idx >= len(capture_order):
                 #all pkts in pcapng and neighbouring lost pkt are processed. process the remaings.
                 for rem_idx in idx_flag_marks.keys():
                     g_statistics_dict['lost_pkt'] += 1
@@ -420,14 +370,14 @@ def refresh_stat():
                 rec_pkt_data(rec_file = g_pkt_rec_file, flush_lost_pkts = True)
                 break
             else:
-                display_curr_idx = g_dg_ring_link['ctrl_blk']['ts_in_capt_ord'][capt_idx]
+                display_curr_idx = capture_order[capt_idx]
         else:
             if display_end_idx == display_curr_idx: 
                 rec_pkt_data(rec_file = g_pkt_rec_file, flush_lost_pkts = True)
                 break
             display_curr_idx = round_add(display_curr_idx, 1)
 
-    g_dg_ring_link['ctrl_blk']['ts_in_capt_ord'].clear()
+    g_capture_order.clear()
 ####################################################################################################
 
 try:
@@ -437,52 +387,34 @@ except IOError:
     print("Open output file " + g_output_file_name + " error.")
     sys.exit(-1)
 
-g_captured_pkts = pyshark.FileCapture(g_pacp_file_name, display_filter = g_pacp_display_filter, keep_packets = False)
+g_start_ts = g_expect_start_ts
+g_first_pkt_ts = None
+g_first_pkt_time = None
+g_packets_by_ts = {}
+g_capture_order = {}
+
+with closing(read_packets(g_pacp_file_name, g_pacp_display_filter, 0x82, PACKET_HEADER)) as packets:
+    for number, sniff_t, (_, _, payload_size, ts), payload in packets:
+        pkt = {
+            'number': number,
+            'sniff_time': sniff_t,
+            'info': {'payload_size': payload_size, 'ts': ts, 'data_bytes': payload},
+        }
+        if g_display_from_1st_pkt:
+            g_capture_order.setdefault(ts, None)
+
+        if g_first_pkt_ts is None:
+            g_first_pkt_ts = ts
+            g_first_pkt_time = sniff_t
+
+        #check ts overload
+        if (g_ts_overload_period > 0) and (sniff_t - g_first_pkt_time > g_ts_overload_period_delta):
+            refresh_stat()
+
+        g_packets_by_ts.setdefault(ts, []).append(pkt)
 
 
-g_dg_ring_link = init_ring_link(g_max_ts + 1)
-g_dg_ring_link['ctrl_blk'] = dict(
-        [
-            ('start_ts', g_expect_start_ts),
-            ('start_ts_node', None),
-            ('first_pkt_time', 0),
-            ('first_pkt_node', None),
-            ('ts_in_capt_ord', [])
-        ]
-        )
-
-g_is_first_pkt = True
-while True:
-    pkt = get_a_pkt(g_captured_pkts)
-    if not(pkt['ret']):
-        print("\nNo more pkts.\n")
-        break
-
-    sniff_t = pkt['sniff_time']
-    sniff_t_str = sniff_t.strftime("%Y%m%d-%H:%M:%S.%f")
-    ts = pkt['info']['ts']
-    if not(ts in g_dg_ring_link['ctrl_blk']['ts_in_capt_ord']): 
-        g_dg_ring_link['ctrl_blk']['ts_in_capt_ord'].append(ts)
-
-
-    if g_is_first_pkt:
-        g_dg_ring_link['ctrl_blk']['first_pkt_time'] = sniff_t
-
-    #check ts overload
-    if (g_ts_overload_period > 0) \
-                and (sniff_t - g_dg_ring_link['ctrl_blk']['first_pkt_time'] > g_ts_overload_period_delta):
-        refresh_stat()
-
-    if not (ts in g_dg_ring_link['indices'].keys()):
-        node = get_a_new_cust_node(ts, sniff_t)
-        insert_node_into_ring_link(g_dg_ring_link, node)
-    else:
-        node = g_dg_ring_link['indices'][ts]
-
-    node['data'].append(pkt)
-    if g_is_first_pkt:
-        g_dg_ring_link['ctrl_blk']['first_pkt_node'] = node
-        g_is_first_pkt = False
+print("\nNo more pkts.\n")
 
 refresh_stat()
 
@@ -512,7 +444,7 @@ if len(g_discarded_pkt_rec_dict['pkts']) > 0:
         should_be_len = pkt_list['should_be_len']
         for pkt in pkt_list['data']:
             sn_time_str = pkt['sniff_time'].strftime("%Y%m%d-%H:%M:%S.%f")
-            pkt_len = pkt['info']['payload_size'] - g_pkt_ele_pos_dict['ts'][1] #not including ts
+            pkt_len = pkt['info']['payload_size'] - TS_HEX_LEN #not including ts
             data_str = sep_hex_str(pkt['info']['data_bytes'], ' ')
             print("|{}|{:0{}}|{}|{}|{}|{}|".format(pkt['number'], pkt['info']['ts'], g_max_ts_digits,
                                                   sn_time_str, pkt_len, should_be_len, data_str),

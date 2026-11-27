@@ -1,10 +1,12 @@
-import pyshark
+from contextlib import closing
 import datetime
 from datetime import timedelta
 import sys
 import os
 import argparse
+from struct import Struct
 from ring_link.ring_link import *
+from tshark_capture import read_packets
 
 g_version = '2.06.00'
 g_app_name = os.path.basename(__file__).split('.')[0]
@@ -104,51 +106,13 @@ if g_pkt_info_file_name: print('{} is: {}'.format(g_pkt_info_file_opt_key , g_pk
 
 g_pacp_display_filter='(ip.src == 24.26.7.51) && (udp) && (ip.len>={})'.format(g_min_valid_pkt_len)
 
-#data begins with "bcbc". e.g.
-#bc bc e1 00
-#[0] is start byte number, and [1] is byte count. "*2" is becaue pkt.data.data is a string...
-g_pkt_ele_pos_dict = \
-{
-    'cmd' :               [2 * 2, 1 * 2],
-    'line_id' :           [0,     2 * 2],
-    'ts' :                [0,     4 * 2],
-    'row_no' :            [0,     1 * 2],
-    'pkt_cnt_per_line' :  [0,     1 * 2],
-    'pkt_no' :            [0,     1 * 2],
-    'eng_area_id' :       [0,     2 * 2],
-    'payload_size' :      [0,     2 * 2],
-}
-#init pkt structure definition
-_tmp_pos, _tmp_len = g_pkt_ele_pos_dict['cmd'][0], g_pkt_ele_pos_dict['cmd'][1] 
-for k in g_pkt_ele_pos_dict.keys():
-    if 'cmd' != k:
-        g_pkt_ele_pos_dict[k][0] = _tmp_pos + _tmp_len
-        _tmp_pos, _tmp_len = g_pkt_ele_pos_dict[k][0], g_pkt_ele_pos_dict[k][1]
+# Skip the two sync bytes, then unpack the fixed-width big-endian fields.
+PACKET_HEADER = Struct(">2xBHIBBBHH")
+PACKET_FIELDS = (
+    'cmd', 'line_id', 'ts', 'row_no', 'pkt_cnt_per_line',
+    'pkt_no', 'eng_area_id', 'payload_size',
+)
 
-print(g_pkt_ele_pos_dict)
-print("")
-
-g_cmd_bytes_str = "e1"
-def get_a_pkt(cap): 
-    pkt = {'ret' : False}
-    while True:
-        try:
-            udp_pkt = cap.next()
-            #ds = str(udp_pkt.data.data)
-            ds = udp_pkt.udp.payload.raw_value
-            if(ds[g_pkt_ele_pos_dict['cmd'][0] :  g_pkt_ele_pos_dict['cmd'][0] + g_pkt_ele_pos_dict['cmd'][1]] 
-                         == g_cmd_bytes_str):
-                pkt['ret'] = True
-                pkt['sniff_time'] = udp_pkt.sniff_time
-                pkt['number'] = udp_pkt.number
-                pkt['info'] = dict()
-                for k in g_pkt_ele_pos_dict.keys():
-                    pkt['info'][k] \
-                        = eval("0x" + ds[g_pkt_ele_pos_dict[k][0] : g_pkt_ele_pos_dict[k][0] + g_pkt_ele_pos_dict[k][1]]) 
-                return pkt 
-        except StopIteration:
-            break;
-    return pkt
 
 g_statistics_dict = \
 {
@@ -306,14 +270,11 @@ if g_pkt_info_file_name != "":
     try:
         g_pkt_info_file = open(g_pkt_info_file_name, "w")
         print("No.|sniff_time|", file = g_pkt_info_file, end = "")
-        for k in g_pkt_ele_pos_dict.keys(): print(k + "|", file = g_pkt_info_file, end = "")
+        for k in PACKET_FIELDS: print(k + "|", file = g_pkt_info_file, end = "")
         print("", file = g_pkt_info_file)
     except IOError:
         print("Open pkt_info file " + g_pkt_info_file_name + " error.")
         sys.exit(-2)
-
-g_captured_pkts = pyshark.FileCapture(g_pacp_file_name, display_filter=g_pacp_display_filter, keep_packets = False)
-
 
 g_start_dt = datetime.datetime.now()
 print(g_start_dt.strftime("%Y%m%d-%H:%M:%S.%f") + " start process")
@@ -326,87 +287,87 @@ g_dg_ring_link['ctrl_blk']['min_t_node'] = None
 
 g_cnt_idx = 0
 g_is_first_pkt = True
-while True:
-    ret = get_a_pkt(g_captured_pkts)
-    if not(ret['ret']):
-        print("\nNo more pkts.\n")
-        break
+with closing(read_packets(g_pacp_file_name, g_pacp_display_filter, 0xe1, PACKET_HEADER)) as packets:
+    for number, sniff_t, fields, _ in packets:
+        ret = {'number': number, 'sniff_time': sniff_t, 'info': dict(zip(PACKET_FIELDS, fields))}
 
-    if g_pkt_info_file_name != "":
-        print(ret['number'] + "|", file = g_pkt_info_file, end = "")
-        print(ret['sniff_time'].strftime("%H:%M:%S.%f") + "|", file = g_pkt_info_file, end = "")
-        for k in ret['info'].keys():
-            print(str(ret['info'][k]) + "|", file = g_pkt_info_file, end = "")
-        print("", file = g_pkt_info_file)
+        if g_pkt_info_file_name != "":
+            print(ret['number'] + "|", file = g_pkt_info_file, end = "")
+            print(ret['sniff_time'].strftime("%H:%M:%S.%f") + "|", file = g_pkt_info_file, end = "")
+            for k in ret['info'].keys():
+                print(str(ret['info'][k]) + "|", file = g_pkt_info_file, end = "")
+            print("", file = g_pkt_info_file)
 
-    ts = ret['info']['ts']
-    if g_is_first_pkt:
-        g_dg_ring_link['ctrl_blk']['expect_min_ts'] = ts if g_expect_start_ts < 0 else g_expect_start_ts
-        g_is_first_pkt = False
+        ts = ret['info']['ts']
+        if g_is_first_pkt:
+            g_dg_ring_link['ctrl_blk']['expect_min_ts'] = ts if g_expect_start_ts < 0 else g_expect_start_ts
+            g_is_first_pkt = False
 
-    sniff_t = ret['sniff_time']
-    sniff_t_str = sniff_t.strftime("%Y%m%d-%H:%M:%S.%f")
-    curr_node = None
-    if ts not in g_dg_ring_link['indices'].keys():
-        new_dg = count_a_new_dg(ret)
-        curr_node = get_a_new_ring_link_node(ts)
-        curr_node['data'] = new_dg
-        ins_ret = insert_node_into_ring_link(g_dg_ring_link, curr_node)
-        if ins_ret != 'normal':
-            g_statistics_dict['discarded_pkt(rb-full)'] += 1
-            g_except_pkt_number_dict['discarded_pkt(rb-full)']['data'].append(dict({'number': ret['number'], 'ts': ts, 
-                'pkt_no': ret['info']['pkt_no'], 'sniff_time': sniff_t_str}))
-            print("No. {}: discared due to ring link full: ts-{}, pkt_no-{}, time-{}".format(ret['number'], 
-                ts, ret['info']['pkt_no'], sniff_t_str))
-            #continue
-        else:
-            if g_dg_ring_link['ctrl_blk']['min_t_node'] == None:
-                g_dg_ring_link['ctrl_blk']['min_t_node'] = curr_node
-    else:
-        curr_node = g_dg_ring_link['indices'][ts]
-        pkt_t_delta = sniff_t - curr_node['data']['min_sniff_time']
-        if pkt_t_delta <= g_pkt_timeout_delta:
-            if ret['info']['pkt_no'] in curr_node['data']['pkt_no']: 
-                g_statistics_dict['dup_pkt'] += 1
-                g_except_pkt_number_dict['dup_pkt']['data'].append(dict({'number': ret['number'], 'ts': ts, 
+        curr_node = None
+        if ts not in g_dg_ring_link['indices'].keys():
+            new_dg = count_a_new_dg(ret)
+            curr_node = get_a_new_ring_link_node(ts)
+            curr_node['data'] = new_dg
+            ins_ret = insert_node_into_ring_link(g_dg_ring_link, curr_node)
+            if ins_ret != 'normal':
+                sniff_t_str = sniff_t.strftime("%Y%m%d-%H:%M:%S.%f")
+                g_statistics_dict['discarded_pkt(rb-full)'] += 1
+                g_except_pkt_number_dict['discarded_pkt(rb-full)']['data'].append(dict({'number': ret['number'], 'ts': ts,
                     'pkt_no': ret['info']['pkt_no'], 'sniff_time': sniff_t_str}))
-                print("No. {}: duplicate pkt_no {} in ts-{}, time-{}".format(ret['number'],
-                                ret['info']['pkt_no'], ts, sniff_t_str))
+                print("No. {}: discared due to ring link full: ts-{}, pkt_no-{}, time-{}".format(ret['number'],
+                    ts, ret['info']['pkt_no'], sniff_t_str))
                 #continue
             else:
-                curr_node['data']['pkt_no'].append(ret['info']['pkt_no'])
-                #this < branch should not be entered because we assume sniff time is in ascendant order
-                #if(sniff_t < curr_node['data']['min_sniff_time']):
-                #    curr_node['data']['min_sniff_time'] = sniff_t
-                if(sniff_t > curr_node['data']['max_sniff_time']):
-                    curr_node['data']['max_sniff_time'] = sniff_t
-                if(len(curr_node['data']['pkt_no']) >= curr_node['data']['pkt_cnt_per_line']):
-                    #a good data group
-                    curr_node['data']['status'] = 'good'
+                if g_dg_ring_link['ctrl_blk']['min_t_node'] == None:
+                    g_dg_ring_link['ctrl_blk']['min_t_node'] = curr_node
         else:
-            curr_node['data']['status'] = 'timeout'
-            refresh_dgs_part(g_dg_ring_link, curr_node, g_data_group_file)
-            new_dg = count_a_new_dg(ret)
-            curr_node = get_a_new_ring_link(ts)
-            curr_node['data'] = new_dg
-            insert_node_into_ring_link(g_dg_ring_link, curr_node)
+            curr_node = g_dg_ring_link['indices'][ts]
+            pkt_t_delta = sniff_t - curr_node['data']['min_sniff_time']
+            if pkt_t_delta <= g_pkt_timeout_delta:
+                if ret['info']['pkt_no'] in curr_node['data']['pkt_no']:
+                    sniff_t_str = sniff_t.strftime("%Y%m%d-%H:%M:%S.%f")
+                    g_statistics_dict['dup_pkt'] += 1
+                    g_except_pkt_number_dict['dup_pkt']['data'].append(dict({'number': ret['number'], 'ts': ts,
+                        'pkt_no': ret['info']['pkt_no'], 'sniff_time': sniff_t_str}))
+                    print("No. {}: duplicate pkt_no {} in ts-{}, time-{}".format(ret['number'],
+                                    ret['info']['pkt_no'], ts, sniff_t_str))
+                    #continue
+                else:
+                    curr_node['data']['pkt_no'].append(ret['info']['pkt_no'])
+                    #this < branch should not be entered because we assume sniff time is in ascendant order
+                    #if(sniff_t < curr_node['data']['min_sniff_time']):
+                    #    curr_node['data']['min_sniff_time'] = sniff_t
+                    if(sniff_t > curr_node['data']['max_sniff_time']):
+                        curr_node['data']['max_sniff_time'] = sniff_t
+                    if(len(curr_node['data']['pkt_no']) >= curr_node['data']['pkt_cnt_per_line']):
+                        #a good data group
+                        curr_node['data']['status'] = 'good'
+            else:
+                curr_node['data']['status'] = 'timeout'
+                refresh_dgs_part(g_dg_ring_link, curr_node, g_data_group_file)
+                new_dg = count_a_new_dg(ret)
+                curr_node = get_a_new_ring_link(ts)
+                curr_node['data'] = new_dg
+                insert_node_into_ring_link(g_dg_ring_link, curr_node)
 
-    min_t_n = g_dg_ring_link['ctrl_blk']['min_t_node']
-    dg_t_delta = sniff_t - min_t_n['data']['min_sniff_time']
-    if dg_t_delta >= g_dg_timeout_delta:
-        e_n = min_t_n['next']
-        while not(e_n is g_dg_ring_link['head']) \
-            and (sniff_t - e_n['data']['min_sniff_time'] >= g_dg_timeout_delta):
-            e_n = e_n['next']
-        if e_n is g_dg_ring_link['head']: e_n = e_n['prev']
-        refresh_dgs_part(g_dg_ring_link, e_n, g_data_group_file)
+        min_t_n = g_dg_ring_link['ctrl_blk']['min_t_node']
+        dg_t_delta = sniff_t - min_t_n['data']['min_sniff_time']
+        if dg_t_delta >= g_dg_timeout_delta:
+            e_n = min_t_n['next']
+            while not(e_n is g_dg_ring_link['head']) \
+                and (sniff_t - e_n['data']['min_sniff_time'] >= g_dg_timeout_delta):
+                e_n = e_n['next']
+            if e_n is g_dg_ring_link['head']: e_n = e_n['prev']
+            refresh_dgs_part(g_dg_ring_link, e_n, g_data_group_file)
         
-    g_cnt_idx += 1
-    if g_cnt_idx >= g_flush_cnt:
-        g_data_group_file.flush()
-        if g_pkt_info_file_name != "":
-            g_pkt_info_file.flush()
-        g_cnt_idx = 0
+        g_cnt_idx += 1
+        if g_cnt_idx >= g_flush_cnt:
+            g_data_group_file.flush()
+            if g_pkt_info_file_name != "":
+                g_pkt_info_file.flush()
+            g_cnt_idx = 0
+
+print("\nNo more pkts.\n")
 
 #if there are remaining pkts, they are all bad.
 refresh_dgs_part(g_dg_ring_link, g_dg_ring_link['tail'], g_data_group_file)
